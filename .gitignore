@@ -1,0 +1,5 @@
+models/
+logs/
+bin/
+__pycache__/
+*.bak*

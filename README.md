@@ -5,7 +5,7 @@ Configurado em 2026-12-01. llama.cpp `llama.cpp-vulkan-git b12901.r11` (commit `
 ## Uso rápido
 
 ```bash
-llm                    # PAINEL (teclado ou mouse): escolhe modelo + raciocínio e abre no harness (~/Meus projetos/harness); carregar/descarregar, router, log
+llm                    # PAINEL (teclado ou mouse): escolhe modelo + raciocínio e abre no harness; ao sair dele, volta pro painel
 llm harness ornith-1.5-9b high   # abre o harness direto no modelo (liga o router e pré-carrega)
 llm start              # sobe o router em http://127.0.0.1:9931 (nenhum modelo carregado ainda)
 llm status             # o que está carregado + VRAM

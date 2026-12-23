@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -394,19 +395,20 @@ func unloadAll() []string {
 	return ids
 }
 
-func execHarness(id, lvl string) error {
+// harnessCmd monta o comando do harness, com o caminho completo
+func harnessCmd(id, lvl string) ([]string, error) {
 	p, err := exec.LookPath("harness")
 	if err != nil { // aberto fora do shell, o PATH pode não ter ~/go/bin
 		p, err = exec.LookPath(filepath.Join(os.Getenv("HOME"), "go", "bin", "harness"))
 	}
 	if err != nil {
-		return errors.New("harness não encontrado no PATH (cd ~/'Meus projetos/harness' && go install .)")
+		return nil, errors.New("harness não encontrado no PATH (cd ~/'Meus projetos/harness' && go install .)")
 	}
-	args := []string{"harness", "-m", id}
+	args := []string{p, "-m", id}
 	if lvl != "" {
 		args = append(args, "-t", lvl)
 	}
-	return syscall.Exec(p, args, os.Environ())
+	return args, nil
 }
 
 func oneLine(s string, n int) string {
@@ -637,14 +639,18 @@ func button(id, sgr, label string, key rune) []seg {
 	return []seg{z(id, sgr, string(rs)), c("", "  ")}
 }
 
-func runTUI() {
+// runTUI abre o painel; think e msg vêm de volta quando o harness aberto por ele termina.
+func runTUI(think int, msg string) {
 	var t tty
 	if err := t.enter(); err != nil {
 		fmt.Fprintln(os.Stderr, "llm: terminal:", err)
 		os.Exit(1)
 	}
-	a := &app{models: readModels(), think: 1, updates: make(chan update, 8), kick: make(chan struct{}, 1), lastRow: -1}
+	a := &app{models: readModels(), think: think, updates: make(chan update, 8), kick: make(chan struct{}, 1), lastRow: -1}
 	a.w, a.h = termSize()
+	if msg != "" {
+		a.note(2, msg)
+	}
 
 	events := make(chan ev, 32)
 	go readInput(events)
@@ -687,10 +693,29 @@ func runTUI() {
 	if a.execID != "" {
 		lvl := levels[a.think]
 		fmt.Printf("abrindo o harness: %s · raciocínio %s\n", a.execID, lvl)
-		if err := execHarness(a.execID, lvl); err != nil {
-			fmt.Fprintln(os.Stderr, "llm:", err)
-			os.Exit(1)
+		// troca de processo: a goroutine que lê o teclado do painel não pode sobreviver junto do harness
+		if err := syscall.Exec(self, []string{"llm", "__open", a.execID, lvl}, os.Environ()); err != nil {
+			die(err.Error())
 		}
+	}
+}
+
+// openAndReturn roda o harness como filho e reabre o painel quando ele termina.
+func openAndReturn(id, lvl string) {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT) // Ctrl+C é do harness
+	msg := ""
+	if args, err := harnessCmd(id, lvl); err != nil {
+		msg = err.Error()
+	} else {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Args[0] = "harness"
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			msg = "o harness terminou com erro: " + err.Error()
+		}
+	}
+	if err := syscall.Exec(self, []string{"llm", "__panel", lvl, msg}, os.Environ()); err != nil {
+		die(err.Error())
 	}
 }
 
@@ -1298,7 +1323,7 @@ func main() {
 	interactive := isTTY(0) && isTTY(1)
 	if len(args) == 0 {
 		if interactive {
-			runTUI()
+			runTUI(1, "")
 		} else {
 			printStatus()
 		}
@@ -1310,7 +1335,7 @@ func main() {
 			if !interactive {
 				die("uso: llm harness <modelo> [off|low|high|xhigh]")
 			}
-			runTUI()
+			runTUI(1, "")
 			return
 		}
 		needKnown(args[1])
@@ -1321,8 +1346,21 @@ func main() {
 		if !freeOllamaCLI() || !vramCLI(args[1]) || !startCLI(args[1]) || !loadCLI(args[1]) {
 			os.Exit(1)
 		}
-		if err := execHarness(args[1], lvl); err != nil {
+		h, err := harnessCmd(args[1], lvl)
+		if err == nil {
+			err = syscall.Exec(h[0], append([]string{"harness"}, h[1:]...), os.Environ())
+		}
+		if err != nil {
 			die(err.Error())
+		}
+	case "__open", "__panel": // internos: o painel abre o harness e depois volta
+		if len(args) != 3 || !interactive {
+			die("uso interno do painel")
+		}
+		if args[0] == "__open" {
+			openAndReturn(args[1], args[2])
+		} else {
+			runTUI(max(0, slices.Index(levels, args[1])), args[2])
 		}
 	case "start":
 		if pid := routerPID(); pid > 0 {

@@ -54,7 +54,10 @@ var ( // var (não const) pra os testes apontarem para servidores e pastas falso
 
 // ---------------------------------------------------------------- backend
 
-type model struct{ id, desc string }
+type model struct {
+	id, desc string
+	vram     int // MiB que ocupa carregado ("; vram:" no ini); 0 = o --fit se ajusta sozinho
+}
 
 func readModels() []model {
 	b, err := os.ReadFile(iniPath)
@@ -74,6 +77,8 @@ func readModels() []model {
 			}
 		case strings.HasPrefix(ln, "; menu:") && cur >= 0:
 			ms[cur].desc = strings.TrimSpace(strings.TrimPrefix(ln, "; menu:"))
+		case strings.HasPrefix(ln, "; vram:") && cur >= 0:
+			ms[cur].vram, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(ln, "; vram:")))
 		}
 	}
 	return ms
@@ -187,6 +192,65 @@ func getStatus() status {
 	}
 	s.vramUsed, s.vramTotal = mib("mem_info_vram_used"), mib("mem_info_vram_total")
 	return s
+}
+
+const minFree = 500 // MiB; com a VRAM no limite o Hyprland já caiu
+
+// quanto o router e os filhos dele (um processo por modelo) ocupam na VRAM, em MiB
+func routerVRAM(pid int) int {
+	if pid == 0 {
+		return 0
+	}
+	pids := []string{strconv.Itoa(pid)}
+	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", pid)) // o filho pertence à thread que o criou
+	for _, t := range tasks {
+		b, _ := os.ReadFile(t)
+		pids = append(pids, strings.Fields(string(b))...)
+	}
+	seen, kib := map[string]bool{}, 0
+	for _, p := range pids {
+		infos, _ := filepath.Glob("/proc/" + p + "/fdinfo/*")
+		for _, f := range infos {
+			b, _ := os.ReadFile(f)
+			client, n := "", 0
+			for _, l := range strings.Split(string(b), "\n") {
+				k, v, _ := strings.Cut(l, ":")
+				if v = strings.TrimSpace(v); k == "drm-client-id" {
+					client = v
+				} else if k == "drm-memory-vram" {
+					n, _ = strconv.Atoi(strings.TrimSuffix(v, " KiB"))
+				}
+			}
+			if client != "" && !seen[client] { // vários fds podem ser o mesmo cliente
+				seen[client] = true
+				kib += n
+			}
+		}
+	}
+	return kib >> 10
+}
+
+// vramLeft calcula o que sobraria com o modelo carregado; freed é o que o modelo atual vai liberar.
+// ok = pode carregar sem perguntar.
+func vramLeft(m model, s status, freed int) (left int, ok bool) {
+	if m.vram == 0 || s.vramTotal == 0 || s.states[m.id] == "loaded" {
+		return 0, true
+	}
+	left = s.vramTotal - s.vramUsed + freed - m.vram
+	return left, left >= minFree
+}
+
+// vramWarn devolve o aviso se o modelo não cabe com folga; "" = pode carregar.
+func vramWarn(id string) string {
+	for _, m := range readModels() {
+		if m.id == id {
+			s := getStatus()
+			if left, ok := vramLeft(m, s, routerVRAM(s.pid)); !ok {
+				return fmt.Sprintf("%s ocupa ~%d MiB: sobrariam %d MiB de VRAM (mínimo %d). Feche programas antes.", id, m.vram, left, minFree)
+			}
+		}
+	}
+	return ""
 }
 
 func startRouter() error {
@@ -501,6 +565,9 @@ type result struct {
 	msg    string
 	level  int // 0 ok, 1 aviso, 2 erro
 	execID string
+
+	ask, label string // pergunta antes de seguir com work
+	work       workFn
 }
 
 type update struct {
@@ -533,6 +600,7 @@ type app struct {
 	msg      string
 	msgLevel int
 
+	pendAsk   string
 	pendLabel string
 	pendWork  workFn
 
@@ -683,6 +751,11 @@ func (a *app) apply(u update) {
 		a.cancel()
 	}
 	a.busy, a.cancel = "", nil
+	if d := u.done; d.ask != "" {
+		a.mode, a.pendAsk, a.pendLabel, a.pendWork = modeConfirm, d.ask, d.label, d.work
+		a.refresh()
+		return
+	}
 	a.note(u.done.level, u.done.msg)
 	a.execID = u.done.execID
 	a.refresh()
@@ -692,9 +765,27 @@ func (a *app) apply(u update) {
 func (a *app) needVRAM(label string, work workFn) {
 	if len(a.st.ollama) > 0 {
 		a.mode, a.pendLabel, a.pendWork = modeConfirm, label, work
+		a.pendAsk = "O Ollama está com " + strings.Join(a.st.ollama, ", ") + " na VRAM — os dois juntos estouram os 8 GB."
 		return
 	}
 	a.run(label, work)
+}
+
+// load carrega o modelo e chama done; se a VRAM não der com folga, pergunta antes.
+func (a *app) load(id string, done func() result) {
+	label := "carregando " + id + "…"
+	work := func(ctx context.Context, stage func(string)) result {
+		if r, ok := startAndLoad(ctx, stage, id); !ok {
+			return r
+		}
+		return done()
+	}
+	a.needVRAM(label, func(ctx context.Context, stage func(string)) result {
+		if w := vramWarn(id); w != "" { // aqui o Ollama já saiu da VRAM
+			return result{ask: w, label: label, work: work}
+		}
+		return work(ctx, stage)
+	})
 }
 
 func fail(err error) result { return result{msg: err.Error(), level: 2} }
@@ -843,17 +934,9 @@ func (a *app) do(id string, mouse bool) bool {
 	m := a.models[a.sel].id
 	switch id {
 	case "harness":
-		a.needVRAM("carregando "+m+"…", func(ctx context.Context, stage func(string)) result {
-			if r, ok := startAndLoad(ctx, stage, m); !ok {
-				return r
-			}
-			return result{execID: m}
-		})
+		a.load(m, func() result { return result{execID: m} })
 	case "load":
-		a.needVRAM("carregando "+m+"…", func(ctx context.Context, stage func(string)) result {
-			if r, ok := startAndLoad(ctx, stage, m); !ok {
-				return r
-			}
+		a.load(m, func() result {
 			return result{msg: fmt.Sprintf("%s pronto · VRAM %d/%d MiB", m, mib("mem_info_vram_used"), mib("mem_info_vram_total"))}
 		})
 	case "unload":
@@ -884,6 +967,10 @@ func (a *app) do(id string, mouse bool) bool {
 		names, label, work := a.st.ollama, a.pendLabel, a.pendWork
 		a.mode, a.pendWork = modeMain, nil
 		if work == nil {
+			return false
+		}
+		if len(names) == 0 {
+			a.run(label, work)
 			return false
 		}
 		a.run("descarregando do Ollama…", func(ctx context.Context, stage func(string)) result {
@@ -973,9 +1060,13 @@ func (a *app) view() [][]seg {
 
 	add()
 	if a.mode == modeConfirm {
-		add(c("33", " ! O Ollama está com "+strings.Join(a.st.ollama, ", ")+" na VRAM — os dois juntos estouram os 8 GB."))
+		add(c("33", " ! "+a.pendAsk))
+		yes := "Carregar mesmo assim (s)"
+		if len(a.st.ollama) > 0 {
+			yes = "Descarregar do Ollama e continuar (s)"
+		}
 		r := []seg{c("", " ")}
-		r = append(r, button("yes", "1;30;43", "Descarregar do Ollama e continuar (s)", 0)...)
+		r = append(r, button("yes", "1;30;43", yes, 0)...)
 		add(append(r, button("no", "7", "Cancelar (n)", 0)...)...)
 	} else {
 		routerLabel := "Ligar router"
@@ -1122,6 +1213,26 @@ func freeOllamaCLI() bool {
 	return true
 }
 
+// vramCLI avisa quando o modelo não cabe com folga; sem terminal, recusa.
+func vramCLI(id string) bool {
+	w := vramWarn(id)
+	if w == "" {
+		return true
+	}
+	fmt.Println(w)
+	if !isTTY(0) {
+		return false
+	}
+	fmt.Print("Carregar mesmo assim? [s/N] ")
+	var ans string
+	fmt.Scanln(&ans)
+	if a := strings.ToLower(ans); strings.HasPrefix(a, "s") || strings.HasPrefix(a, "y") {
+		return true
+	}
+	fmt.Println("cancelado")
+	return false
+}
+
 func startCLI(id string) bool {
 	if id != "" && routerLacks(id) {
 		fmt.Println("reiniciando o router (modelo novo no models.ini)…")
@@ -1207,7 +1318,7 @@ func main() {
 		if len(args) > 2 {
 			lvl = args[2]
 		}
-		if !freeOllamaCLI() || !startCLI(args[1]) || !loadCLI(args[1]) {
+		if !freeOllamaCLI() || !vramCLI(args[1]) || !startCLI(args[1]) || !loadCLI(args[1]) {
 			os.Exit(1)
 		}
 		if err := execHarness(args[1], lvl); err != nil {
@@ -1237,7 +1348,7 @@ func main() {
 			die("uso: llm load <modelo>")
 		}
 		needKnown(args[1])
-		if !freeOllamaCLI() || !startCLI(args[1]) || !loadCLI(args[1]) {
+		if !freeOllamaCLI() || !vramCLI(args[1]) || !startCLI(args[1]) || !loadCLI(args[1]) {
 			os.Exit(1)
 		}
 	case "unload":

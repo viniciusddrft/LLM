@@ -22,6 +22,7 @@ Depois de 30 min ocioso o modelo sai da VRAM sozinho (`sleep-idle-seconds`).
 **Ollama e llama.cpp disputam os mesmos 8 GB.** Não use os dois com modelo carregado ao mesmo tempo.
 `llm` é um programa em Go só com a stdlib (fonte em ~/Meus projetos/llm/src, binário em ~/Meus projetos/llm/bin/llm, symlink em ~/.local/bin). A pasta do projeto é descoberta pelo próprio binário (`<pasta>/bin/llm`), mas os caminhos dos modelos no `models.ini` são absolutos. Recompilar: `cd ~/"Meus projetos/llm/src" && go build -o ../bin/llm .`. O antigo ~/Meus projetos/llm/llm.sh continua funcionando (mesmo pidfile/log). Se o `ollama ps` mostrar modelo carregado, o `llm start` pergunta se pode descarregá-lo do Ollama antes de subir.
 A descrição de cada modelo no menu vem da linha `; menu:` logo abaixo da seção dele no models.ini.
+Modelo com `fit = off` também tem `; vram: N` (MiB que ele ocupa carregado). Se sobrarem menos de 500 MiB, o `llm` avisa e pergunta antes de carregar. Mudou `ctx-size`, `ubatch-size` ou quant? Meça de novo. Trocar de modelo por dentro do harness (`/model`) não passa por essa checagem.
 (O serviço `ollama` pode ficar ativo; ele só ocupa VRAM quando algum cliente o chama.)
 
 Arquivos:

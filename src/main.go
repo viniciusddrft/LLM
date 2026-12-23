@@ -1,7 +1,7 @@
 // llm — painel do llama.cpp (router na porta 9931) que abre o harness (~/Meus projetos/harness).
 // Só stdlib: terminal em modo raw + mouse (SGR 1006). Build:
 //
-//	cd ~/"Meus projetos/llm/src" && go build -o ../bin/llm .
+//	cd src && go build -o ../bin/llm .
 package main
 
 import (
@@ -31,18 +31,16 @@ llm status                   router, modelo carregado, VRAM
 llm load <modelo>            carrega e espera ficar pronto
 llm unload                   tira o modelo da VRAM (router continua no ar)
 llm logs                     acompanha o log
-Modelos: ~/Meus projetos/llm/models.ini (a linha "; menu:" de cada seção é a descrição no painel)
+Modelos: models.ini, na pasta do llm (a linha "; menu:" de cada seção é a descrição no painel)
 `
 
-const (
-	port = "9931"
-	base = "http://127.0.0.1:" + port
-	drm  = "/sys/class/drm/card1/device/"
-)
-
-var (
-	ollamaAPI = "http://127.0.0.1:11434" // var (não const) pra poder apontar um Ollama falso em teste
-	dir       = filepath.Join(os.Getenv("HOME"), "Meus projetos", "llm")
+var ( // var (não const) pra os testes apontarem para servidores e pastas falsos
+	port      = "9931"
+	base      = "http://127.0.0.1:" + port
+	drm       = "/sys/class/drm/card1/device/"
+	ollamaAPI = "http://127.0.0.1:11434"
+	self, _   = os.Executable()                  // <pasta>/bin/llm, já sem symlink
+	dir       = filepath.Dir(filepath.Dir(self)) // a pasta do projeto pode mudar de lugar
 	iniPath   = filepath.Join(dir, "models.ini")
 	logPath   = filepath.Join(dir, "logs", "router.log")
 	pidPath   = filepath.Join(dir, "logs", "router.pid")
